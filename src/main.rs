@@ -2,7 +2,7 @@ mod registry;
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
-use registry::{registry, Kind, Lib};
+use registry::{is_commit, registry, Kind, Lib};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -372,6 +372,7 @@ fn curses_alias(name: &str, win: bool) -> &str {
     match name {
         "ncurses" | "ncursesw" => "pdcurses",
         "sqlite3" => "sqlite3_amalgamation",
+        "mysqlpp" => "mysqlpp_src",
         _ => name,
     }
 }
@@ -423,12 +424,29 @@ fn fetch(ctx: &Ctx, lib: &Lib) -> Result<PathBuf> {
     let part = base.join(format!("{}.partial", lib.repo_dir()));
     if part.exists() { std::fs::remove_dir_all(&part)?; }
     eprintln!("[rsfmake] downloading {} @ {}", lib.name, lib.tag);
-    run(
-        Command::new("git")
-        .args(["clone", "--depth", "1", "--recurse-submodules", "--shallow-submodules", "--branch"])
-        .arg(&lib.tag).arg(&lib.git).arg(&part),
-        "git clone",
-    )?;
+    if is_commit(&lib.tag) {
+        let git = |args: &[&str]| run(Command::new("git").arg("-C").arg(&part).args(args), "git");
+        run(Command::new("git").args(["init", "-q"]).arg(&part), "git init")?;
+        git(&["fetch", "-q", "--depth", "1", &lib.git, &lib.tag])?;
+        git(&["checkout", "-q", "FETCH_HEAD"])?;
+        // submódulos com caminho relativo precisam de um remote
+        git(&["remote", "add", "origin", &lib.git])?;
+        // no Windows bastam os submódulos diretos (os aninhados do NanoGUI são só para Linux/Python)
+        let mut sub = vec!["submodule", "update", "--init", "--depth", "1"];
+        if ctx.target == Plat::Linux { sub.push("--recursive"); }
+        git(&sub)?;
+        // exceção: o NanoGUI usa o tsl/robin_map.h, um submódulo dentro de outro
+        if lib.name == "nanogui" && ctx.target == Plat::Windows {
+            git(&["-C", "ext/nanobind", "submodule", "update", "--init", "--depth", "1"])?;
+        }
+    } else {
+        run(
+            Command::new("git")
+            .args(["clone", "--depth", "1", "--recurse-submodules", "--shallow-submodules", "--branch"])
+            .arg(&lib.tag).arg(&lib.git).arg(&part),
+            "git clone",
+        )?;
+    }
     std::fs::rename(&part, &dir)?;
     Ok(dir)
 }
@@ -465,7 +483,8 @@ fn build_cmake_dep(ctx: &Ctx, l: &Lib, src: &Path) -> Result<()> {
     // UTF-8: MSVC nativo no Windows; GCC/Clang/MinGW nos demais casos
     if cfg!(windows) && ctx.target == Plat::Windows {
         c.arg("-DCMAKE_C_FLAGS=/utf-8");
-        c.arg("-DCMAKE_CXX_FLAGS=/utf-8");
+        // passar CMAKE_CXX_FLAGS substitui os padrões do CMake, então o /EHsc precisa voltar
+        c.arg("-DCMAKE_CXX_FLAGS=/utf-8 /EHsc /DWIN32 /D_WINDOWS");
     } else {
         c.arg("-DCMAKE_C_FLAGS=-finput-charset=UTF-8 -fexec-charset=UTF-8");
         c.arg("-DCMAKE_CXX_FLAGS=-finput-charset=UTF-8 -fexec-charset=UTF-8");
@@ -473,7 +492,8 @@ fn build_cmake_dep(ctx: &Ctx, l: &Lib, src: &Path) -> Result<()> {
     if let Some(t) = &ctx.toolchain { c.arg(format!("-DCMAKE_TOOLCHAIN_FILE={}", fwd(t))); }
     c.args(&l.opts);
     run(&mut c, &format!("cmake configure ({})", l.name))?;
-    run(ctx.cmd("cmake").arg("--build").arg(&bdir), &format!("build ({})", l.name))?;
+    // o env também vale para scripts `cmake -P` chamados durante o build (bin2c do NanoGUI no CMake 4)
+    run(ctx.cmd("cmake").env("CMAKE_POLICY_VERSION_MINIMUM", "3.5").arg("--build").arg(&bdir), &format!("build ({})", l.name))?;
     run(ctx.cmd("cmake").arg("--install").arg(&bdir), &format!("install ({})", l.name))?;
 
     std::fs::create_dir_all(stamp.parent().unwrap())?;
@@ -527,6 +547,60 @@ fn write_ncurses_shim(ctx: &Ctx) -> Result<()> {
     let body = "#pragma once\n// gerado pelo rsfmake: ncurses no Windows = PDCursesMod\n#include <curses.h>\n";
     if std::fs::read_to_string(&path).map(|s| s != body).unwrap_or(true) {
         std::fs::write(&path, body)?;
+    }
+    Ok(())
+}
+
+/// Faz o que o configure/bootstrap da MySQL++ faria: gera os headers e ajusta os includes do Windows.
+fn prepare_mysqlpp(ctx: &Ctx, src: &Path) -> Result<()> {
+    let lib = src.join("lib");
+
+    let header = lib.join("mysql++.h");
+    if !header.is_file() {
+        let text = std::fs::read_to_string(lib.join("mysql++.h.in"))?
+            .replace("@MYSQLPP_VERSION_MAJOR@", "3")
+            .replace("@MYSQLPP_VERSION_MINOR@", "3")
+            .replace("@MYSQLPP_VERSION_BUGFIX@", "0");
+        std::fs::write(&header, text)?;
+    }
+
+    if !lib.join("querydef.h").is_file() {
+        // o Git para Windows já traz o perl em <Git>/usr/bin
+        let perl = which("perl")
+            .or_else(|| {
+                let git = which("git")?;
+                Some(git.parent()?.parent()?.join("usr").join("bin").join("perl.exe")).filter(|p| p.is_file())
+            })
+            .ok_or_else(|| anyhow!("perl not found (it ships with Git for Windows)"))?;
+        run(Command::new(perl).arg("querydef.pl").current_dir(&lib), "querydef.pl (mysql++)")?;
+    }
+
+    // o mysql.h da MariaDB não inclui windows.h/winsock2.h, e a MySQL++ conta com isso
+    const MARK: &str = "// rsfmake: includes\n";
+    const INCS: &str = "#if defined(_WIN32)\n#include <winsock2.h>\n#include <windows.h>\n#endif\n#include <cstring>\n";
+    for e in std::fs::read_dir(&lib)?.flatten() {
+        let p = e.path();
+        if p.extension().is_some_and(|x| x == "cpp") {
+            let body = std::fs::read(&p)?;
+            if !body.starts_with(MARK.as_bytes()) {
+                std::fs::write(&p, [MARK.as_bytes(), INCS.as_bytes(), body.as_slice()].concat())?;
+            }
+        }
+    }
+
+    // std::unary_function não existe mais no C++17
+    let cpool = lib.join("cpool.cpp");
+    let text = std::fs::read_to_string(&cpool)?;
+    let old = " : std::unary_function<ConnInfoT, bool>";
+    if text.contains(old) { std::fs::write(&cpool, text.replace(old, ""))?; }
+
+    // permite tanto <mysql++.h> quanto <mysql++/mysql++.h>
+    let out = ctx.prefix().join("include").join("mysql++");
+    std::fs::create_dir_all(&out)?;
+    for e in std::fs::read_dir(&lib)?.flatten() {
+        if e.path().extension().is_some_and(|x| x == "h") {
+            std::fs::copy(e.path(), out.join(e.file_name()))?;
+        }
     }
     Ok(())
 }
@@ -614,6 +688,7 @@ fn prepare_deps(ctx: &Ctx, libs: &[Lib]) -> Result<Vec<(Lib, Option<PathBuf>)>> 
         let src = fetch(ctx, l)?;
         if l.kind == Kind::Cmake { build_cmake_dep(ctx, l, &src)?; }
         if l.name == "pdcurses" { write_ncurses_shim(ctx)?; }
+        if l.name == "mysqlpp_src" { prepare_mysqlpp(ctx, &src)?; }
         out.push((l.clone(), Some(src)));
     }
     Ok(out)
@@ -791,6 +866,10 @@ fn gen_cmake(ctx: &Ctx, m: &Manifest, deps: &[(Lib, Option<PathBuf>)]) -> Result
     // UTF-8 em fontes e strings literais (MSVC e GCC/Clang/MinGW)
     writeln!(c, "if(MSVC)")?;
     writeln!(c, "  target_compile_options({name} PRIVATE /utf-8)")?;
+    // sem isto o MSVC diz que é C++98, e a MySQL++ tenta usar std::auto_ptr
+    if deps.iter().any(|(l, _)| l.name == "mysqlpp_src") {
+        writeln!(c, "  target_compile_options({name} PRIVATE /Zc:__cplusplus)")?;
+    }
     writeln!(c, "else()")?;
     writeln!(c, "  target_compile_options({name} PRIVATE -finput-charset=UTF-8 -fexec-charset=UTF-8)")?;
     writeln!(c, "endif()")?;
@@ -830,12 +909,21 @@ fn load_manifest(root: &Path) -> Result<Manifest> {
 fn copy_runtime(ctx: &Ctx, out: &Path) -> Result<()> {
     let prefix = ctx.prefix();
     if ctx.target == Plat::Windows {
-        if let Ok(rd) = std::fs::read_dir(prefix.join("bin")) {
-            for e in rd.flatten() {
-                if e.path().extension().is_some_and(|x| x == "dll") {
-                    std::fs::copy(e.path(), out.join(e.file_name()))?;
+        // Algumas libs (ex: MariaDB Connector/C) instalam a DLL em lib/ em vez de bin/
+        for sub in ["bin", "lib"] {
+            if let Ok(rd) = std::fs::read_dir(prefix.join(sub)) {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if p.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("dll")) {
+                        std::fs::copy(&p, out.join(e.file_name()))?;
+                    }
                 }
             }
+        }
+        // O conector da MariaDB exporta a mesma API do MySQL; se algo pedir libmysql.dll, entrega a libmariadb.dll com esse nome
+        let maria = out.join("libmariadb.dll");
+        if maria.is_file() {
+            std::fs::copy(&maria, out.join("libmysql.dll"))?;
         }
     } else if let Ok(rd) = std::fs::read_dir(prefix.join("lib")) {
         for e in rd.flatten() {

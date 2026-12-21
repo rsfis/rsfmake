@@ -120,8 +120,14 @@ impl Lib {
       pub fn repo_dir(&self) -> String {
             let base = self.git.trim_end_matches('/').rsplit('/').next().unwrap_or("repo");
             let base = base.trim_end_matches(".git");
-            format!("{}-{}", base, self.tag.replace('/', "_"))
+            let tag = if is_commit(&self.tag) { &self.tag[..10] } else { &self.tag };
+            format!("{}-{}", base, tag.replace('/', "_"))
       }
+}
+
+/// `tag` com 40 dígitos hexadecimais é um commit, que o `git clone --branch` não aceita.
+pub fn is_commit(tag: &str) -> bool {
+      tag.len() == 40 && tag.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 pub fn registry() -> HashMap<String, Lib> {
@@ -357,12 +363,17 @@ pub fn registry() -> HashMap<String, Lib> {
             .libs(&["OgreBites", "OgreOverlay", "OgreRTShaderSystem", "OgreMain"])
             .inc(&["include/OGRE", "include/OGRE/Bites", "include/OGRE/Overlay", "include/OGRE/RTShaderSystem"])
             .sys_linux(&["pthread", "dl"]),
-            Lib::new("nanogui", &gh("wjakob/nanogui"), "master", Cmake).shared()
-            .opts(&["-DNANOGUI_BUILD_EXAMPLE=OFF", "-DNANOGUI_BUILD_PYTHON=OFF",
-                  "-DNANOGUI_INSTALL=ON"])
-            .libs(&["nanogui"]).inc(&["include"])
-            .deps(&["eigen"]).sys_linux(&["GL", "pthread", "dl"])
-            .apt(&["libgl-dev", "libx11-dev", "libxrandr-dev", "libxinerama-dev", "libxcursor-dev", "libxi-dev"]),
+            // NanoGUI mantido pela equipe do Mitsuba, fixado num commit (15/09/2026). Já traz GLFW, NanoVG e GLAD.
+            Lib::new("nanogui", &gh("mitsuba-renderer/nanogui"), "fdfb56fe49c89e326eedfb71839012f640770daf", Cmake).shared()
+            .opts(&["-DNANOGUI_BUILD_EXAMPLES=OFF", "-DNANOGUI_BUILD_PYTHON=OFF",
+                  "-DNANOGUI_BUILD_SHARED=ON", "-DNANOGUI_INSTALL=ON"])
+            .libs(&["nanogui"]).inc(&["include", "include/nanovg", "include/glad"])
+            // mesmas definições PUBLIC do CMake do NanoGUI: sem NANOGUI_SHARED o exe não importa a DLL direito
+            // e sem NANOGUI_GLAD os headers usam <GL/gl.h> em vez do glad (o que derruba o programa)
+            .defs(&["NANOGUI_USE_OPENGL", "NANOGUI_SHARED", "NVG_SHARED", "NANOGUI_GLAD", "GLAD_GLAPI_EXPORT"])
+            .sys_linux(&["GL", "pthread", "dl"])
+            .apt(&["libgl-dev", "libx11-dev", "libxrandr-dev", "libxinerama-dev", "libxcursor-dev", "libxi-dev",
+                   "libwayland-dev", "libxkbcommon-dev", "wayland-protocols", "pkg-config", "libdbus-1-dev"]),
             Lib::new("box2d", &gh("erincatto/box2d"), "v2.4.2", Cmake)
             .opts(&["-DBOX2D_BUILD_UNIT_TESTS=OFF", "-DBOX2D_BUILD_TESTBED=OFF"])
             .libs(&["box2d"]).inc(&["include"]),
@@ -373,13 +384,21 @@ pub fn registry() -> HashMap<String, Lib> {
                   "-DSQLITECPP_BUILD_TESTS=OFF", "-DSQLITECPP_BUILD_EXAMPLES=OFF",
                   "-DSQLITECPP_INTERNAL_SQLITE=ON"])
             .libs(&["SQLiteCpp", "sqlite3"]).sys_linux(&["pthread", "dl"]),
-            // mysql++: lib do sistema (sudo apt install libmysql++-dev). Includes: <mysql++/mysql++.h>
+            // mysql++: no Linux vem do apt. No Windows o rsfmake troca por `mysqlpp_src` (tudo automático).
             Lib::new("mysqlpp", "", "", System)
-            .libs(&["mysqlpp", "mysqlclient"]).libs_win(&["mysqlpp", "libmysql"])
-            .inc(&["/usr/include/mysql"])
-            .apt(&["libmysql++-dev"])
-            .win_sdk("MYSQLPP_DIR", "Build/install mysql++ together with MySQL Connector/C and set MYSQLPP_DIR to a folder with include/ (mysql++/ and mysql.h) and lib/ (mysqlpp.lib, libmysql.lib)")
-            .win_inc(&["include/mysql"]),
+            .libs(&["mysqlpp", "mysqlclient"])
+            .inc(&["/usr/include/mysql", "/usr/include/mysql++"])
+            .apt(&["libmysql++-dev"]),
+            // Windows: MySQL++ compilada junto com o projeto, usando o conector C da MariaDB (compatível com MySQL).
+            Lib::new("mysqlpp_src", &gh("tangentsoft/mysqlpp"), "v3.3.0", Sources)
+            .srcs(&["lib/*.cpp"]).inc(&["lib"]).defs(&["MYSQLPP_NO_DLL"])
+            .deps(&["mariadb_connector_c"]),
+            // 3.3.x: a 3.4 passa a exigir SSL por padrão, o que falha em servidores MySQL antigos.
+            Lib::new("mariadb_connector_c", &gh("mariadb-corporation/mariadb-connector-c"), "v3.3.22", Cmake)
+            .opts(&["-DINSTALL_LIBDIR=lib", "-DINSTALL_PLUGINDIR=lib/plugin", "-DWITH_UNIT_TESTS=OFF",
+                  "-DCLIENT_PLUGIN_CACHING_SHA2_PASSWORD=STATIC"])
+            .libs(&["mariadbclient"]).inc(&["include/mariadb"])
+            .sys_win(&["ws2_32", "advapi32", "shlwapi", "crypt32", "bcrypt", "secur32"]),
             // QTL: wrapper C++ sobre clientes MySQL/SQLite/ODBC (precisa de mysqlpp/sqlite3 conforme o uso)
             Lib::new("qtl", &gh("qicosmos/qtl"), "master", Header).inc(&["include"]),
 
