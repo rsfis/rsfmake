@@ -76,6 +76,7 @@ sudo dnf install -y gcc-c++ cmake ninja-build git pkgconf python3
 
 ### On Windows:
 ```bash
+winget install 7zip.7zip
 winget install --id Microsoft.VisualStudio.2022.BuildTools --override "--wait --passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
 winget install --id Kitware.CMake
 winget install --id Ninja-build.Ninja
