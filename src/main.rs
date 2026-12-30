@@ -502,10 +502,39 @@ fn build_cmake_dep(ctx: &Ctx, l: &Lib, src: &Path) -> Result<()> {
 }
 
 /// SDK proprietário baixado à mão: copia binários para redist/<plat>/<arch>/{lib,bin}.
+/// Windows: pasta padrão do instalador. Linux (só há o .tar.gz): /opt ou a pasta pessoal.
+fn find_system_fmod(target: Plat) -> Option<PathBuf> {
+    if target == Plat::Windows {
+        let pf = std::env::var("ProgramFiles(x86)").unwrap_or_else(|_| r"C:\Program Files (x86)".into());
+        let dir = Path::new(&pf).join("FMOD SoundSystem").join("FMOD Studio API Windows");
+        return dir.is_dir().then_some(dir);
+    }
+    let mut bases = vec![PathBuf::from("/opt")];
+    if let Ok(home) = std::env::var("HOME") {
+        bases.push(PathBuf::from(&home));
+        bases.push(PathBuf::from(&home).join("Downloads"));
+    }
+    bases.iter().find_map(|base| {
+        let mut found: Vec<PathBuf> = std::fs::read_dir(base).ok()?.flatten().map(|e| e.path())
+            .filter(|p| p.file_name().is_some_and(|n| {
+                let n = n.to_string_lossy();
+                n == "fmod" || (n.starts_with("fmodstudioapi") && n.ends_with("linux"))
+            }) && p.join("api").join("core").is_dir())
+            .collect();
+        found.sort();
+        found.pop() // a versão mais nova
+    })
+}
+
 fn install_prebuilt(ctx: &Ctx, l: &Lib) -> Result<PathBuf> {
     let root = match std::env::var(&l.sdk_env) {
         Ok(p) if !l.sdk_env.is_empty() => PathBuf::from(p),
         _ => ctx.root.join("redist").join("_sdk").join(&l.sdk_dir),
+    };
+    // FMOD é instalado pelo usuário: sem FMOD_SDK nem redist/_sdk/fmod, procura no sistema
+    let root = match l.sdk_dir == "fmod" && !root.is_dir() {
+        true => find_system_fmod(ctx.target).unwrap_or(root),
+        false => root,
     };
     if !root.is_dir() {
         bail!("SDK for '{}' not found at {}.\n{}", l.name, root.display(), l.help);
@@ -662,7 +691,12 @@ fn check_windows_requirements(ctx: &Ctx, l: &Lib) -> Result<()> {
         bail!("'{}' needs a manual install on Windows: set {} to the library folder.\n{}", l.name, l.win_env.replace(',', " or "), l.win_help);
     };
     let bin = ctx.prefix().join("bin");
-    for d in WIN_DLL_DIRS {
+    // o VLC deixa as DLLs na raiz e precisa da pasta plugins/ ao lado do .exe
+    let vlc = l.name == "libvlc";
+    if vlc && root.join("plugins").is_dir() {
+        copy_dir(&root.join("plugins"), &bin.join("plugins"))?;
+    }
+    for d in WIN_DLL_DIRS.iter().copied().chain(vlc.then_some(".")) {
         if let Ok(rd) = std::fs::read_dir(root.join(d)) {
             for e in rd.flatten() {
                 if e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("dll")) {
@@ -705,7 +739,7 @@ fn include_dirs(ctx: &Ctx, l: &Lib, src: Option<&Path>) -> Vec<String> {
 }
 
 /// Subpastas (relativas à raiz de uma lib instalada à mão no Windows) onde procurar .lib e .dll.
-const WIN_LIB_DIRS: &[&str] = &["lib", "lib/x64", "lib64", "lib/VC/x64/MD", "VS2022/MS64/dll", "VS2019/MS64/dll", "MS64/dll"];
+const WIN_LIB_DIRS: &[&str] = &["lib", "lib/x64", "lib64", "lib/VC/x64/MD", "sdk/lib", "VS2022/MS64/dll", "VS2019/MS64/dll", "MS64/dll"];
 const WIN_DLL_DIRS: &[&str] = &["bin", "bin/x64", "VS2022/MS64/dll", "VS2019/MS64/dll", "MS64/dll"];
 
 /// Windows: pasta raiz de uma lib instalada à mão (variável de ambiente `win_env`, aceita vários nomes separados por vírgula).
@@ -729,8 +763,9 @@ fn win_root(ctx: &Ctx, l: &Lib) -> Option<PathBuf> {
 
 /// Pasta (ela mesma ou uma subpasta direta) que contém `include/`.
 fn find_sdk_root(dir: &Path) -> Option<PathBuf> {
-    if dir.join("include").is_dir() { return Some(dir.to_path_buf()); }
-    std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|p| p.join("include").is_dir())
+    let ok = |p: &Path| p.join("include").is_dir() || p.join("sdk").join("include").is_dir();
+    if ok(dir) { return Some(dir.to_path_buf()); }
+    std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|p| ok(p))
 }
 
 /// Windows: baixa o zip da lib (`win_zip`) para redist/_sdk/<lib> e extrai. Usa curl.exe e tar.exe, que já vêm no Windows 10+.
@@ -750,8 +785,21 @@ fn download_win_sdk(ctx: &Ctx, l: &Lib) -> Result<Option<PathBuf>> {
     if !got { return Ok(None); }
     let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
     let sys_tar = Path::new(&sysroot).join("System32").join("tar.exe");
-    let mut tar = Command::new(if sys_tar.is_file() { sys_tar } else { PathBuf::from("tar") });
-    tar.arg("-xf").arg(&zip).arg("-C").arg(&dir);
+    // o VLC só traz o sdk/ no .7z, e o tar do Windows nem sempre abre 7z: usa o 7-Zip se houver
+    let seven = [r"C:\Program Files\7-Zip\7z.exe", r"C:\Program Files (x86)\7-Zip\7z.exe"]
+        .iter().map(Path::new).find(|p| p.is_file());
+    let mut tar = match seven {
+        Some(z) => {
+            let mut c = Command::new(z);
+            c.args(["x", "-y"]).arg(format!("-o{}", dir.display())).arg(&zip);
+            c
+        }
+        None => {
+            let mut c = Command::new(if sys_tar.is_file() { sys_tar } else { PathBuf::from("tar") });
+            c.arg("-xf").arg(&zip).arg("-C").arg(&dir);
+            c
+        }
+    };
     run(&mut tar, &format!("extract ({})", l.name))?;
     let _ = std::fs::remove_file(&zip);
     Ok(find_sdk_root(&dir))
@@ -919,6 +967,9 @@ fn copy_runtime(ctx: &Ctx, out: &Path) -> Result<()> {
                     }
                 }
             }
+        }
+        if prefix.join("bin").join("plugins").is_dir() {
+            copy_dir(&prefix.join("bin").join("plugins"), &out.join("plugins"))?;
         }
         // O conector da MariaDB exporta a mesma API do MySQL; se algo pedir libmysql.dll, entrega a libmariadb.dll com esse nome
         let maria = out.join("libmariadb.dll");

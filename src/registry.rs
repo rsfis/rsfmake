@@ -251,6 +251,14 @@ pub fn registry() -> HashMap<String, Lib> {
             .libs(&["steam_api"]).libs_win(&["steam_api64"]),
 
             // ---------- Áudio ----------
+            // libvlc: Linux usa o pacote do sistema; no Windows baixa o zip oficial (sdk/, DLLs e plugins/).
+            Lib::new("libvlc", "", "", System)
+            .libs(&["vlc"]).libs_win(&["libvlc"])
+            .apt(&["libvlc-dev", "vlc-plugin-base"])
+            .win_sdk("VLC_DIR", "Download the VLC win64 .7z, extract it and set VLC_DIR to that folder (it has sdk/, libvlc.dll and plugins/)")
+            .win_inc(&["sdk/include"])
+            .win_zip(&["https://download.videolan.org/pub/videolan/vlc/3.0.24/win64/vlc-3.0.24-win64.7z",
+                       "https://get.videolan.org/vlc/3.0.24/win64/vlc-3.0.24-win64.7z"]),
             Lib::new("openal", &gh("kcat/openal-soft"), "1.23.1", Cmake).shared()
             .opts(&["-DALSOFT_UTILS=OFF", "-DALSOFT_EXAMPLES=OFF", "-DALSOFT_TESTS=OFF",
                   "-DALSOFT_INSTALL_EXAMPLES=OFF", "-DALSOFT_INSTALL_UTILS=OFF", "-DLIBTYPE=SHARED"])
@@ -321,7 +329,7 @@ pub fn registry() -> HashMap<String, Lib> {
             // ---------- OpenGL loader ----------
             // glad v1 (gera o loader no build; exige python no PATH). Uso: #include <glad/glad.h>
             Lib::new("glad", &gh("Dav1dde/glad"), "v0.1.36", Cmake)
-            .opts(&["-DGLAD_INSTALL=ON", "-DGLAD_PROFILE=core", "-DGLAD_API=gl=3.3",
+            .opts(&["-DGLAD_INSTALL=ON", "-DGLAD_PROFILE=compatibility", "-DGLAD_API=gl=4.6",
                   "-DGLAD_GENERATOR=c", "-DGLAD_EXTENSIONS="])
             // GLFW_INCLUDE_NONE: o glfw3.h não inclui GL/gl.h, então a ordem glad/glfw deixa de importar
             .libs(&["glad"]).defs(&["GLFW_INCLUDE_NONE"]).sys_linux(&["dl"]),
